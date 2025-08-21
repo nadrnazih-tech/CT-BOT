@@ -1,0 +1,262 @@
+const express = require("express");
+const axios = require("axios");
+const morgan = require("morgan");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const PAGE_ACCESS_TOKEN = process.env.PAGE_ACCESS_TOKEN; // Render env var
+const VERIFY_TOKEN = process.env.VERIFY_TOKEN || "dev_verify_token"; // Render env var
+
+if (!PAGE_ACCESS_TOKEN) {
+  console.warn("⚠️ PAGE_ACCESS_TOKEN is not set yet.");
+}
+if (!VERIFY_TOKEN) {
+  console.warn("⚠️ VERIFY_TOKEN is not set yet.");
+}
+
+app.use(express.json({ verify: (req, res, buf) => (req.rawBody = buf) }));
+app.use(morgan("dev"));
+
+/* ----------------------------- Sample Catalog ----------------------------- */
+const CATALOG = [
+  {
+    id: "p1",
+    title: "Smart Watch",
+    subtitle: "Fitness tracking, 7-day battery",
+    price: "$49",
+    image: "https://picsum.photos/seed/watch/600/400",
+    url: "https://example.com/products/watch"
+  },
+  {
+    id: "p2",
+    title: "Wireless Buds",
+    subtitle: "Noise cancelling, 24h case",
+    price: "$39",
+    image: "https://picsum.photos/seed/buds/600/400",
+    url: "https://example.com/products/buds"
+  }
+];
+
+/* ------------------------------ Send helpers ------------------------------ */
+async function callSendAPI(payload) {
+  const url = `https://graph.facebook.com/v19.0/me/messages?access_token=${encodeURIComponent(
+    PAGE_ACCESS_TOKEN
+  )}`;
+  try {
+    const { data } = await axios.post(url, payload);
+    return data;
+  } catch (err) {
+    console.error("❌ callSendAPI error:", err.response?.data || err.message);
+  }
+}
+
+function sendText(psid, text) {
+  return callSendAPI({
+    recipient: { id: psid },
+    message: { text }
+  });
+}
+
+function sendQuickMenu(psid) {
+  return callSendAPI({
+    recipient: { id: psid },
+    message: {
+      text: "What would you like to do?",
+      quick_replies: [
+        { content_type: "text", title: "Browse Offers", payload: "SHOW_CAROUSEL" },
+        { content_type: "text", title: "Reveal Card", payload: "REVEAL_CARD" },
+        { content_type: "text", title: "Talk to Agent", payload: "AGENT" },
+        { content_type: "text", title: "Help", payload: "HELP" }
+      ]
+    }
+  });
+}
+
+function sendCarousel(psid) {
+  const elements = CATALOG.map((item) => ({
+    title: `${item.title} — ${item.price}`,
+    image_url: item.image,
+    subtitle: item.subtitle,
+    buttons: [
+      { type: "postback", title: "Show details", payload: `DETAILS_${item.id}` },
+      { type: "web_url", title: "Buy", url: item.url, webview_height_ratio: "tall" }
+    ]
+  }));
+
+  return callSendAPI({
+    recipient: { id: psid },
+    message: {
+      attachment: {
+        type: "template",
+        payload: { template_type: "generic", elements }
+      }
+    }
+  });
+}
+
+function sendRevealCard(psid) {
+  // “Reveal” pattern: send a card with a button; clicking it triggers a postback → bot replies with more info.
+  return callSendAPI({
+    recipient: { id: psid },
+    message: {
+      attachment: {
+        type: "template",
+        payload: {
+          template_type: "button",
+          text: "Tap the button to reveal details 👀",
+          buttons: [{ type: "postback", title: "Reveal details", payload: "REVEAL_P1" }]
+        }
+      }
+    }
+  });
+}
+
+function sendDetails(psid, productId) {
+  const p = CATALOG.find((x) => x.id === productId);
+  if (!p) return sendText(psid, "Sorry, I couldn't find that product.");
+
+  return callSendAPI({
+    recipient: { id: psid },
+    message: {
+      attachment: {
+        type: "image",
+        payload: { url: p.image, is_reusable: false }
+      }
+    }
+  }).then(() =>
+    sendText(
+      psid,
+      `${p.title}\n${p.subtitle}\nPrice: ${p.price}\nLink: ${p.url}`
+    )
+  );
+}
+
+/* --------------------------- Keyword recognition -------------------------- */
+function intentFromText(text = "") {
+  const t = text.toLowerCase();
+  if (/(start|menu|hi|hello|get started)/.test(t)) return "MENU";
+  if (/(offer|offers|deal|deals|promo|carousel|browse)/.test(t)) return "CAROUSEL";
+  if (/(reveal|detail|details)/.test(t)) return "REVEAL";
+  if (/(agent|human|support|help)/.test(t)) return "AGENT";
+  return "ECHO";
+}
+
+/* ----------------------------- Event handlers ----------------------------- */
+async function handleMessage(psid, message) {
+  if (message.quick_reply?.payload) {
+    return handlePostback(psid, { payload: message.quick_reply.payload });
+  }
+
+  const text = message.text?.trim();
+  const intent = intentFromText(text);
+
+  switch (intent) {
+    case "MENU":
+      return sendQuickMenu(psid);
+    case "CAROUSEL":
+      return sendCarousel(psid);
+    case "REVEAL":
+      return sendRevealCard(psid);
+    case "AGENT":
+      return sendText(psid, "Okay! I’ll alert a human agent to reach out ASAP.");
+    default:
+      return sendText(psid, `You said: "${text ?? "…" }". Type "menu" to see options.`);
+  }
+}
+
+function handlePostback(psid, postback) {
+  const payload = postback.payload || "";
+  if (payload === "GET_STARTED") {
+    return sendText(psid, "Welcome! 🙌 Type 'menu' to see options.");
+  }
+  if (payload === "SHOW_CAROUSEL") {
+    return sendCarousel(psid);
+  }
+  if (payload === "REVEAL_CARD" || payload === "REVEAL_P1") {
+    // In real use, match to a product ID or user context
+    return sendDetails(psid, "p1");
+  }
+  if (payload.startsWith("DETAILS_")) {
+    const id = payload.replace("DETAILS_", "");
+    return sendDetails(psid, id);
+  }
+  if (payload === "AGENT") {
+    return sendText(psid, "Okay! I’ll alert a human agent to reach out ASAP.");
+  }
+  if (payload === "HELP") {
+    return sendText(psid, "Try: 'offers', 'reveal', 'menu', or 'agent'.");
+  }
+  return sendText(psid, "Got it 👍");
+}
+
+/* --------------------------- Webhook verification -------------------------- */
+app.get("/webhook", (req, res) => {
+  const mode = req.query["hub.mode"];
+  const token = req.query["hub.verify_token"];
+  const challenge = req.query["hub.challenge"];
+  if (mode === "subscribe" && token === VERIFY_TOKEN) {
+    return res.status(200).send(challenge);
+  }
+  return res.sendStatus(403);
+});
+
+/* ---------------------------- Receive messages ---------------------------- */
+app.post("/webhook", async (req, res) => {
+  const body = req.body;
+
+  if (body.object === "page") {
+    for (const entry of body.entry || []) {
+      for (const event of entry.messaging || []) {
+        const psid = event.sender?.id;
+        if (!psid) continue;
+
+        if (event.message) await handleMessage(psid, event.message);
+        if (event.postback) await handlePostback(psid, event.postback);
+      }
+    }
+    return res.status(200).send("EVENT_RECEIVED");
+  }
+  return res.sendStatus(404);
+});
+
+/* ---------------------- One-time Messenger profile setup ------------------- */
+async function setupMessengerProfile() {
+  const url = `https://graph.facebook.com/v19.0/me/messenger_profile?access_token=${encodeURIComponent(
+    PAGE_ACCESS_TOKEN
+  )}`;
+
+  const payload = {
+    get_started: { payload: "GET_STARTED" },
+    greeting: [{ locale: "default", text: "Welcome! I can show offers, reveal details, and more." }],
+    persistent_menu: [
+      {
+        locale: "default",
+        composer_input_disabled: false,
+        call_to_actions: [
+          { type: "postback", title: "Browse Offers", payload: "SHOW_CAROUSEL" },
+          { type: "postback", title: "Reveal Card", payload: "REVEAL_CARD" },
+          { type: "postback", title: "Talk to Agent", payload: "AGENT" }
+        ]
+      }
+    ]
+  };
+
+  try {
+    const { data } = await axios.post(url, payload);
+    console.log("✅ Messenger profile set:", data);
+    return data;
+  } catch (err) {
+    console.error("❌ setupMessengerProfile error:", err.response?.data || err.message);
+  }
+}
+
+// Call this once from a browser to create Get Started + menu
+app.get("/setup", async (_req, res) => {
+  if (!PAGE_ACCESS_TOKEN) return res.status(500).send("PAGE_ACCESS_TOKEN missing");
+  await setupMessengerProfile();
+  res.send("Setup attempted. Check server logs for results.");
+});
+
+app.get("/", (_req, res) => res.send("OK"));
+app.listen(PORT, () => console.log(`🚀 Bot listening on :${PORT}`));
